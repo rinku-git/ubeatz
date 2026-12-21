@@ -6,9 +6,10 @@
     "keywords": ["laravel", "framework"],
     "license": "MIT",
     "require": {
-        "php": "^8.3",
+        "php": "^8.4",
         "ext-intl": "*",
         "ext-pdo_pgsql": "*",
+        "ext-zip": "*",
         "filament/filament": "~5.0",
         "james-heinrich/getid3": "^1.9",
         "laravel/framework": "^13.17",
