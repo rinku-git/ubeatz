@@ -33,7 +33,7 @@ class CatalogImportTest extends TestCase
 
     public function test_imports_a_single_disc_album(): void
     {
-        $this->putFile('Test Artist/folder.jpg');
+        $this->putFile('Test Artist/Test Artist.jpg');
         $this->putFile('Test Artist/Test Album/cover.jpg');
         $this->putFile('Test Artist/Test Album/01 - Song One.mp3');
         $this->putFile('Test Artist/Test Album/01 - Song One.lrc');
@@ -61,6 +61,35 @@ class CatalogImportTest extends TestCase
         $this->assertNotNull($song->lyrics_path);
         Storage::disk('b2')->assertExists($song->file_path);
         Storage::disk('b2')->assertExists($song->lyrics_path);
+    }
+
+    public function test_falls_back_to_folder_image_for_the_artist(): void
+    {
+        $this->putFile('Test Artist/folder.jpg');
+        $this->putFile('Test Artist/Test Album/01 - Song One.mp3');
+
+        $this->artisan('catalog:import', ['--path' => $this->library, '--sync' => true])
+            ->assertSuccessful();
+
+        $artist = Artist::query()->where('name', 'Test Artist')->first();
+
+        $this->assertNotNull($artist);
+        $this->assertNotNull($artist->image_path);
+        Storage::disk('b2')->assertExists($artist->image_path);
+    }
+
+    public function test_ignores_unrelated_images_in_the_artist_folder(): void
+    {
+        $this->putFile('Test Artist/random-picture.jpg');
+        $this->putFile('Test Artist/Test Album/01 - Song One.mp3');
+
+        $this->artisan('catalog:import', ['--path' => $this->library, '--sync' => true])
+            ->assertSuccessful();
+
+        $artist = Artist::query()->where('name', 'Test Artist')->first();
+
+        $this->assertNotNull($artist);
+        $this->assertNull($artist->image_path);
     }
 
     public function test_imports_multi_disc_albums(): void

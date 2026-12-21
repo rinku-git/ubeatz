@@ -218,9 +218,9 @@ class CatalogImporter
 
     private function uploadArtistImage(Artist $artist, string $artistDir, bool $delete): bool
     {
-        $image = $artistDir.'/folder.jpg';
+        $image = $this->artistImagePath($artistDir);
 
-        if ($artist->image_path !== null || ! is_file($image)) {
+        if ($artist->image_path !== null || $image === null) {
             return false;
         }
 
@@ -233,6 +233,47 @@ class CatalogImporter
         }
 
         return true;
+    }
+
+    /**
+     * Find the artist picture: deemix names it after the artist (`Anuel AA.jpg`),
+     * but a `folder.jpg` is also accepted as a fallback.
+     */
+    private function artistImagePath(string $artistDir): ?string
+    {
+        $artistName = mb_strtolower(basename($artistDir));
+        $extensions = ['jpg', 'jpeg', 'png', 'webp'];
+
+        $files = glob($artistDir.'/*');
+
+        if ($files === false) {
+            return null;
+        }
+
+        $fallback = null;
+
+        foreach ($files as $file) {
+            if (! is_file($file)) {
+                continue;
+            }
+
+            $base = pathinfo($file, PATHINFO_FILENAME);
+            $extension = mb_strtolower(pathinfo($file, PATHINFO_EXTENSION));
+
+            if (! in_array($extension, $extensions, true)) {
+                continue;
+            }
+
+            if (mb_strtolower($base) === $artistName) {
+                return $file;
+            }
+
+            if (mb_strtolower($base) === 'folder') {
+                $fallback = $file;
+            }
+        }
+
+        return $fallback;
     }
 
     private function uploadAlbumCover(Album $album, string $albumDir, bool $delete): bool
