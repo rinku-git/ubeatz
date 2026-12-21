@@ -19,4 +19,18 @@ return [
         'password' => env('ADMIN_PASSWORD'),
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Music library
+    |--------------------------------------------------------------------------
+    |
+    | Root directory of the local music library that the catalog importer
+    | scans. This is only required on the machine that runs the import.
+    |
+    */
+
+    'library' => [
+        'path' => env('MUSIC_LIBRARY_PATH'),
+    ],
+
 ];
