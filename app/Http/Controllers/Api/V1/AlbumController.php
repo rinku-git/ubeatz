@@ -28,6 +28,10 @@ class AlbumController extends Controller
                 $request->filled('search'),
                 fn ($query) => $query->whereRaw('lower(title) like ?', ['%'.mb_strtolower((string) $request->input('search')).'%']),
             )
+            ->when(
+                $request->filled('genre'),
+                fn ($query) => $query->whereHas('songs', fn ($q) => $q->where('genre', $request->input('genre'))),
+            )
             ->orderBy('title')
             ->paginate($perPage);
 

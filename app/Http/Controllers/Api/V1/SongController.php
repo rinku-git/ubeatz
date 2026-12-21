@@ -32,6 +32,10 @@ class SongController extends Controller
                 $request->filled('search'),
                 fn ($query) => $query->whereRaw('lower(title) like ?', ['%'.mb_strtolower((string) $request->input('search')).'%']),
             )
+            ->when(
+                $request->filled('genre'),
+                fn ($query) => $query->where('genre', $request->input('genre')),
+            )
             ->orderBy('album_id')
             ->orderBy('disc_number')
             ->orderBy('track_number')
