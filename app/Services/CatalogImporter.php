@@ -2,7 +2,6 @@
 
 namespace App\Services;
 
-use App\Jobs\ProcessSongJob;
 use App\Models\Album;
 use App\Models\Artist;
 use App\Models\Song;
@@ -12,15 +11,17 @@ use Illuminate\Support\Str;
 class CatalogImporter
 {
     /**
-     * Import the music library under the given root directory.
+     * Scan the library under the given root directory: creates the artist, album
+     * and song records, uploads artist pictures and album covers, and returns the
+     * songs that still need their audio (and lyrics) uploaded to B2.
      *
-     * @return array{artists: int, albums: int, songs: int, uploads: int}
+     * @return array<int, array{song: Song, mp3: string, lrc: ?string}>
      */
-    public function run(string $root, bool $delete, bool $sync = false): array
+    public function scan(string $root, bool $delete): array
     {
         $root = rtrim($root, '/\\');
 
-        $artists = $albums = $songs = $uploads = 0;
+        $pending = [];
 
         foreach ($this->childDirectories($root) as $artistDir) {
             $artist = $this->findOrCreateArtist($artistDir);
@@ -29,11 +30,7 @@ class CatalogImporter
                 continue;
             }
 
-            $artists++;
-
-            if ($this->uploadArtistImage($artist, $artistDir, $delete)) {
-                $uploads++;
-            }
+            $this->uploadArtistImage($artist, $artistDir, $delete);
 
             foreach ($this->childDirectories($artistDir) as $albumDir) {
                 $album = $this->findOrCreateAlbum($artist, $albumDir);
@@ -42,11 +39,7 @@ class CatalogImporter
                     continue;
                 }
 
-                $albums++;
-
-                if ($this->uploadAlbumCover($album, $albumDir, $delete)) {
-                    $uploads++;
-                }
+                $this->uploadAlbumCover($album, $albumDir, $delete);
 
                 foreach ($this->songFiles($albumDir) as $discNumber => $mp3Paths) {
                     foreach ($mp3Paths as $mp3Path) {
@@ -56,30 +49,21 @@ class CatalogImporter
                             continue;
                         }
 
-                        $songs++;
-
                         if ($song->file_path !== null) {
                             continue;
                         }
 
-                        $job = new ProcessSongJob($song, $mp3Path, $this->lyricsPathFor($mp3Path), $delete);
-
-                        if ($sync) {
-                            $job->handle(app(MetadataReader::class));
-                        } else {
-                            dispatch($job);
-                        }
+                        $pending[] = [
+                            'song' => $song,
+                            'mp3' => $mp3Path,
+                            'lrc' => $this->lyricsPathFor($mp3Path),
+                        ];
                     }
                 }
             }
         }
 
-        return [
-            'artists' => $artists,
-            'albums' => $albums,
-            'songs' => $songs,
-            'uploads' => $uploads,
-        ];
+        return $pending;
     }
 
     /**

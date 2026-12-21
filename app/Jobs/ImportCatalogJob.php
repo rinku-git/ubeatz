@@ -2,7 +2,8 @@
 
 namespace App\Jobs;
 
-use App\Services\CatalogImporter;
+use App\Models\ImportRun;
+use App\Services\ImportRunner;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 
@@ -13,16 +14,19 @@ class ImportCatalogJob implements ShouldQueue
     /**
      * Create a new job instance.
      */
-    public function __construct(
-        public string $root,
-        public bool $deleteSource,
-    ) {}
+    public function __construct(public int $importRunId) {}
 
     /**
      * Execute the job.
      */
-    public function handle(CatalogImporter $importer): void
+    public function handle(ImportRunner $runner): void
     {
-        $importer->run($this->root, $this->deleteSource);
+        $run = ImportRun::query()->find($this->importRunId);
+
+        if ($run === null) {
+            return;
+        }
+
+        $runner->executeQueued($run);
     }
 }

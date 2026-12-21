@@ -2,17 +2,18 @@
 
 namespace App\Filament\Pages;
 
-use App\Jobs\ImportCatalogJob;
+use App\Models\ImportRun;
 use App\Services\CatalogImporter;
+use App\Services\ImportRunner;
 use BackedEnum;
 use Filament\Actions\Action;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\Toggle;
 use Filament\Notifications\Notification;
 use Filament\Pages\Page;
-use Filament\Schemas\Components\Section;
-use Filament\Schemas\Schema;
 use Filament\Support\Icons\Heroicon;
+use Illuminate\Support\Collection;
+use RuntimeException;
 
 class ImportCatalog extends Page
 {
@@ -24,14 +25,31 @@ class ImportCatalog extends Page
 
     protected static ?int $navigationSort = 90;
 
-    public function content(Schema $schema): Schema
+    protected string $view = 'filament.pages.import-catalog';
+
+    public function activeRun(): ?ImportRun
     {
-        return $schema
-            ->components([
-                Section::make('Importar biblioteca local')
-                    ->description('Escanea tu carpeta de música (deemix), lee los metadatos de cada pista y sube los archivos a Backblaze B2. El proceso se ejecuta en segundo plano a través de la cola de trabajos.')
-                    ->schema([]),
-            ]);
+        return ImportRun::query()->active()->latest()->first();
+    }
+
+    /**
+     * @return Collection<int, ImportRun>
+     */
+    public function runs(): Collection
+    {
+        return ImportRun::query()->with('user')->latest()->limit(10)->get();
+    }
+
+    public function libraryPath(): ?string
+    {
+        return config('ubeatz.library.path');
+    }
+
+    public function libraryAvailable(): bool
+    {
+        $path = $this->libraryPath();
+
+        return $path !== null && is_dir($path);
     }
 
     /**
@@ -57,7 +75,7 @@ class ImportCatalog extends Page
                         ->helperText('Muestra cuántos artistas, álbumes y canciones se importarían, sin subir nada.')
                         ->default(false),
                 ])
-                ->action(function (array $data, CatalogImporter $importer): void {
+                ->action(function (array $data, CatalogImporter $importer, ImportRunner $runner): void {
                     $path = rtrim($data['path'], '/\\');
 
                     if (! is_dir($path)) {
@@ -82,11 +100,57 @@ class ImportCatalog extends Page
                         return;
                     }
 
-                    ImportCatalogJob::dispatch($path, (bool) $data['delete']);
+                    try {
+                        $runner->start($path, (bool) $data['delete'], user: auth()->user());
+                    } catch (RuntimeException $e) {
+                        Notification::make()
+                            ->title('Importación no iniciada')
+                            ->body($e->getMessage())
+                            ->danger()
+                            ->send();
+
+                        return;
+                    }
 
                     Notification::make()
                         ->title('Importación encolada')
                         ->body('El proceso comenzará en segundo plano. Mantén el worker de colas en ejecución (`php artisan queue:work`).')
+                        ->success()
+                        ->send();
+                }),
+            Action::make('retry-failed')
+                ->label('Reintentar fallidas')
+                ->icon(Heroicon::ArrowPath)
+                ->color('warning')
+                ->visible(fn (ImportRunner $runner): bool => ImportRun::query()->whereNotNull('failed_song_ids')->exists())
+                ->requiresConfirmation()
+                ->modalDescription('Se reencolarán las canciones que fallaron en la última importación con errores. Requiere el worker de colas activo.')
+                ->action(function (ImportRunner $runner): void {
+                    try {
+                        $run = $runner->retryFailed(auth()->user());
+                    } catch (RuntimeException $e) {
+                        Notification::make()
+                            ->title('No se pudo reintentar')
+                            ->body($e->getMessage())
+                            ->danger()
+                            ->send();
+
+                        return;
+                    }
+
+                    if ($run === null || $run->total_songs === 0) {
+                        Notification::make()
+                            ->title('Nada que reintentar')
+                            ->body('No hay canciones fallidas pendientes.')
+                            ->info()
+                            ->send();
+
+                        return;
+                    }
+
+                    Notification::make()
+                        ->title('Reintento encolado')
+                        ->body("Se reencolaron {$run->total_songs} canciones.")
                         ->success()
                         ->send();
                 }),

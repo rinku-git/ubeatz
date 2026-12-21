@@ -2,15 +2,22 @@
 
 namespace App\Jobs;
 
+use App\Models\ImportRun;
 use App\Models\Song;
 use App\Services\MetadataReader;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Storage;
+use Throwable;
 
 class ProcessSongJob implements ShouldQueue
 {
     use Queueable;
+
+    /**
+     * The number of times the job may be attempted before being marked failed.
+     */
+    public int $tries = 3;
 
     /**
      * Create a new job instance.
@@ -20,6 +27,7 @@ class ProcessSongJob implements ShouldQueue
         public string $mp3Path,
         public ?string $lrcPath,
         public bool $deleteSource,
+        public ?int $importRunId = null,
     ) {}
 
     /**
@@ -28,6 +36,8 @@ class ProcessSongJob implements ShouldQueue
     public function handle(MetadataReader $reader): void
     {
         if (! is_file($this->mp3Path)) {
+            $this->recordSuccess();
+
             return;
         }
 
@@ -64,5 +74,29 @@ class ProcessSongJob implements ShouldQueue
                 @unlink($this->lrcPath);
             }
         }
+
+        $this->recordSuccess();
+    }
+
+    /**
+     * Handle a job failure after all attempts have been exhausted.
+     */
+    public function failed(Throwable $exception): void
+    {
+        $this->importRun()?->recordFailure($this->song->id);
+    }
+
+    private function recordSuccess(): void
+    {
+        $this->importRun()?->recordSuccess($this->song->lyrics_path !== null);
+    }
+
+    private function importRun(): ?ImportRun
+    {
+        if ($this->importRunId === null) {
+            return null;
+        }
+
+        return ImportRun::query()->find($this->importRunId);
     }
 }

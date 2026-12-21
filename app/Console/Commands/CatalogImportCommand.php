@@ -2,10 +2,14 @@
 
 namespace App\Console\Commands;
 
+use App\Enums\ImportRunStatus;
+use App\Models\ImportRun;
 use App\Services\CatalogImporter;
+use App\Services\ImportRunner;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
+use RuntimeException;
 
 #[Signature('catalog:import
     {--path= : Root directory of the music library}
@@ -15,7 +19,7 @@ use Illuminate\Console\Command;
 #[Description('Import the local music library into the catalog and upload files to Backblaze B2')]
 class CatalogImportCommand extends Command
 {
-    public function handle(CatalogImporter $importer): int
+    public function handle(CatalogImporter $importer, ImportRunner $runner): int
     {
         $root = $this->option('path') ?: config('ubeatz.library.path');
 
@@ -38,14 +42,55 @@ class CatalogImportCommand extends Command
         $delete = (bool) $this->option('delete');
         $sync = (bool) $this->option('sync');
 
-        $stats = $importer->run($root, $delete, $sync);
+        try {
+            $run = $runner->createRun($root, $delete);
+        } catch (RuntimeException $e) {
+            $this->error($e->getMessage());
 
-        $this->info("Import finished: {$stats['artists']} artists, {$stats['albums']} albums, {$stats['songs']} songs queued.");
-
-        if (! $sync && $stats['songs'] > 0) {
-            $this->warn('Song processing is queued. Run `php artisan queue:work` to process the jobs.');
+            return self::FAILURE;
         }
 
+        $pending = $runner->prepare($run);
+
+        if ($run->status === ImportRunStatus::Failed) {
+            $this->error('Import failed while scanning: '.($run->error ?? 'unknown error'));
+
+            return self::FAILURE;
+        }
+
+        $total = $run->total_songs;
+        $this->info("Import started: {$total} songs pending.");
+
+        if ($total > 0) {
+            if ($sync) {
+                $bar = $this->output->createProgressBar($total);
+                $bar->start();
+
+                $runner->processSync($run, $pending, function () use ($bar): void {
+                    $bar->advance();
+                });
+
+                $bar->finish();
+                $this->newLine();
+            } else {
+                $runner->processQueued($run, $pending);
+
+                $this->warn('Song processing is queued. Run `php artisan queue:work` to process the jobs.');
+            }
+        }
+
+        $this->printSummary($run->fresh());
+
         return self::SUCCESS;
+    }
+
+    private function printSummary(ImportRun $run): void
+    {
+        $this->info(sprintf(
+            'Import finished: %d processed, %d failed, %d with lyrics.',
+            $run->processed_songs,
+            $run->failed_songs,
+            $run->lyrics_songs,
+        ));
     }
 }
