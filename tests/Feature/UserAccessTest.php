@@ -39,20 +39,20 @@ class UserAccessTest extends TestCase
     {
         Sanctum::actingAs(User::factory()->create());
 
-        $this->getJson('/api/user')->assertOk();
+        $this->getJson('/api/v1/me')->assertOk();
     }
 
     public function test_inactive_users_cannot_use_the_api(): void
     {
         Sanctum::actingAs(User::factory()->inactive()->create());
 
-        $this->getJson('/api/user')->assertForbidden();
+        $this->getJson('/api/v1/me')->assertForbidden();
     }
 
     public function test_expired_users_cannot_use_the_api(): void
     {
         Sanctum::actingAs(User::factory()->expired()->create());
 
-        $this->getJson('/api/user')->assertForbidden();
+        $this->getJson('/api/v1/me')->assertForbidden();
     }
 }

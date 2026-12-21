@@ -33,4 +33,19 @@ return [
         'path' => env('MUSIC_LIBRARY_PATH'),
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Downloads
+    |--------------------------------------------------------------------------
+    |
+    | Lifetime (in minutes) of the signed temporary URLs returned by the API
+    | for streaming and downloading. Files never pass through the server: the
+    | URL points directly to Backblaze B2 and expires after this many minutes.
+    |
+    */
+
+    'download' => [
+        'ttl' => (int) env('DOWNLOAD_URL_TTL', 60),
+    ],
+
 ];
