@@ -6,18 +6,24 @@ use App\Models\Album;
 use App\Models\Artist;
 use App\Models\Song;
 use Illuminate\Database\Eloquent\Collection;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class CatalogImporter
 {
+    public function __construct(
+        private B2Uploader $uploader,
+    ) {}
+
     /**
      * Scan the library under the given root directory: creates the artist, album
      * and song records, uploads artist pictures and album covers, and returns the
      * songs that still need their audio (and lyrics) uploaded to B2.
      *
-     * Existing records are preloaded once and missing songs are inserted in
-     * batches, so the scan makes a handful of queries regardless of library size.
+     * The filesystem is discovered first; existing records are preloaded once,
+     * missing artists, albums and songs are inserted in batches, and images are
+     * uploaded concurrently, so the scan makes a handful of queries regardless
+     * of library size.
      *
      * @return array<int, array{song: Song, mp3: string, lrc: ?string}>
      */
@@ -25,64 +31,52 @@ class CatalogImporter
     {
         $root = rtrim($root, '/\\');
 
+        [$artistDirs, $albumDirs, $songEntries] = $this->discover($root);
+
         $artists = Artist::query()->get()->keyBy('slug');
         $albums = Album::query()->get()->keyBy(fn (Album $album): string => $album->artist_id.'|'.$album->slug);
         $songs = Song::query()->get()->keyBy('source_path');
 
+        $this->ensureArtists($artists, $artistDirs);
+        $this->ensureAlbums($albums, $albumDirs, $artists);
+        $this->uploadImages($artistDirs, $albumDirs, $artists, $albums, $delete);
+
         $pending = [];
         $newSongs = [];
 
-        foreach ($this->childDirectories($root) as $artistDir) {
-            $artist = $this->resolveArtist($artistDir, $artists);
+        foreach ($songEntries as $entry) {
+            $artist = $artists->get($entry['artist_slug']);
+            $album = $artist !== null ? $albums->get($artist->id.'|'.$entry['album_slug']) : null;
 
-            if ($artist === null) {
+            if ($artist === null || $album === null) {
                 continue;
             }
 
-            $this->uploadArtistImage($artist, $artistDir, $delete);
+            $song = $songs->get($entry['source_path']);
 
-            foreach ($this->childDirectories($artistDir) as $albumDir) {
-                $album = $this->resolveAlbum($artist, $albumDir, $albums);
+            if ($song === null) {
+                $newSongs[] = [
+                    'album_id' => $album->id,
+                    'artist_id' => $artist->id,
+                    'title' => $entry['title'],
+                    'track_number' => $entry['track_number'],
+                    'disc_number' => $entry['disc_number'],
+                    'source_path' => $entry['source_path'],
+                    'mp3' => $entry['mp3'],
+                ];
 
-                if ($album === null) {
-                    continue;
-                }
-
-                $this->uploadAlbumCover($album, $albumDir, $delete);
-
-                foreach ($this->songFiles($albumDir) as $discNumber => $mp3Paths) {
-                    foreach ($mp3Paths as $mp3Path) {
-                        $sourcePath = $this->relativePath($root, $mp3Path);
-                        $song = $songs->get($sourcePath);
-
-                        if ($song === null) {
-                            [$trackNumber, $title] = $this->parseTrackFilename(basename($mp3Path));
-
-                            $newSongs[] = [
-                                'album_id' => $album->id,
-                                'artist_id' => $artist->id,
-                                'title' => $title,
-                                'track_number' => $trackNumber,
-                                'disc_number' => $discNumber,
-                                'source_path' => $sourcePath,
-                                'mp3' => $mp3Path,
-                            ];
-
-                            continue;
-                        }
-
-                        if ($song->file_path !== null) {
-                            continue;
-                        }
-
-                        $pending[] = [
-                            'song' => $song,
-                            'mp3' => $mp3Path,
-                            'lrc' => $this->lyricsPathFor($mp3Path),
-                        ];
-                    }
-                }
+                continue;
             }
+
+            if ($song->file_path !== null) {
+                continue;
+            }
+
+            $pending[] = [
+                'song' => $song,
+                'mp3' => $entry['mp3'],
+                'lrc' => $this->lyricsPathFor($entry['mp3']),
+            ];
         }
 
         return array_merge($pending, $this->insertMissingSongs($newSongs));
@@ -179,47 +173,286 @@ class CatalogImporter
     }
 
     /**
-     * @param  Collection<int, Artist>  $artists
+     * Walk the library tree and describe the artists, albums and songs found on disk.
+     *
+     * @return array{
+     *     0: array<string, array{name: string, dirs: array<int, string>}>,
+     *     1: array<string, array{artist_slug: string, slug: string, title: string, dirs: array<int, string>}>,
+     *     2: array<int, array{artist_slug: string, album_slug: string, mp3: string, disc_number: int, track_number: ?int, title: string, source_path: string}>
+     * }
      */
-    private function resolveArtist(string $artistDir, Collection &$artists): ?Artist
+    private function discover(string $root): array
     {
-        $name = basename($artistDir);
-        $slug = Str::slug($name);
+        $artistDirs = [];
+        $albumDirs = [];
+        $songEntries = [];
 
-        if ($slug === '') {
-            return null;
+        foreach ($this->childDirectories($root) as $artistDir) {
+            $artistName = basename($artistDir);
+            $artistSlug = Str::slug($artistName);
+
+            if ($artistSlug === '') {
+                continue;
+            }
+
+            $artistDirs[$artistSlug] ??= ['name' => $artistName, 'dirs' => []];
+            $artistDirs[$artistSlug]['dirs'][] = $artistDir;
+
+            foreach ($this->childDirectories($artistDir) as $albumDir) {
+                $albumTitle = basename($albumDir);
+                $albumSlug = Str::slug($albumTitle);
+
+                if ($albumSlug === '') {
+                    continue;
+                }
+
+                $albumKey = $artistSlug.'|'.$albumSlug;
+                $albumDirs[$albumKey] ??= [
+                    'artist_slug' => $artistSlug,
+                    'slug' => $albumSlug,
+                    'title' => $albumTitle,
+                    'dirs' => [],
+                ];
+                $albumDirs[$albumKey]['dirs'][] = $albumDir;
+
+                foreach ($this->songFiles($albumDir) as $discNumber => $mp3Paths) {
+                    foreach ($mp3Paths as $mp3Path) {
+                        [$trackNumber, $title] = $this->parseTrackFilename(basename($mp3Path));
+
+                        $songEntries[] = [
+                            'artist_slug' => $artistSlug,
+                            'album_slug' => $albumSlug,
+                            'mp3' => $mp3Path,
+                            'disc_number' => $discNumber,
+                            'track_number' => $trackNumber,
+                            'title' => $title,
+                            'source_path' => $this->relativePath($root, $mp3Path),
+                        ];
+                    }
+                }
+            }
         }
 
-        if (! $artists->has($slug)) {
-            $artists->put($slug, Artist::query()->create(['slug' => $slug, 'name' => $name]));
-        }
-
-        return $artists->get($slug);
+        return [$artistDirs, $albumDirs, $songEntries];
     }
 
     /**
-     * @param  Collection<int, Album>  $albums
+     * @param  Collection<string, Artist>  $artists
+     * @param  array<string, array{name: string, dirs: array<int, string>}>  $artistDirs
      */
-    private function resolveAlbum(Artist $artist, string $albumDir, Collection &$albums): ?Album
+    private function ensureArtists(Collection $artists, array $artistDirs): void
     {
-        $title = basename($albumDir);
-        $slug = Str::slug($title);
+        $missing = [];
 
-        if ($slug === '') {
-            return null;
+        foreach ($artistDirs as $slug => $meta) {
+            if (! $artists->has($slug)) {
+                $missing[] = ['name' => $meta['name'], 'slug' => $slug];
+            }
         }
 
-        $key = $artist->id.'|'.$slug;
-
-        if (! $albums->has($key)) {
-            $albums->put($key, Album::query()->create([
-                'artist_id' => $artist->id,
-                'slug' => $slug,
-                'title' => $title,
-            ]));
+        if ($missing === []) {
+            return;
         }
 
-        return $albums->get($key);
+        foreach (array_chunk($missing, 200) as $chunk) {
+            $now = now();
+
+            Artist::query()->insert(array_map(fn (array $item): array => [
+                'name' => $item['name'],
+                'slug' => $item['slug'],
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $chunk));
+
+            $created = Artist::query()
+                ->whereIn('slug', array_column($chunk, 'slug'))
+                ->get();
+
+            foreach ($created as $artist) {
+                $artists->put($artist->slug, $artist);
+            }
+        }
+    }
+
+    /**
+     * @param  Collection<string, Album>  $albums
+     * @param  array<string, array{artist_slug: string, slug: string, title: string, dirs: array<int, string>}>  $albumDirs
+     * @param  Collection<string, Artist>  $artists
+     */
+    private function ensureAlbums(Collection $albums, array $albumDirs, Collection $artists): void
+    {
+        $missing = [];
+
+        foreach ($albumDirs as $meta) {
+            $artist = $artists->get($meta['artist_slug']);
+
+            if ($artist === null) {
+                continue;
+            }
+
+            $key = $artist->id.'|'.$meta['slug'];
+
+            if (! $albums->has($key)) {
+                $missing[$key] = [
+                    'artist_id' => $artist->id,
+                    'slug' => $meta['slug'],
+                    'title' => $meta['title'],
+                ];
+            }
+        }
+
+        if ($missing === []) {
+            return;
+        }
+
+        foreach (array_chunk($missing, 200) as $chunk) {
+            $now = now();
+
+            Album::query()->insert(array_map(fn (array $item): array => [
+                'artist_id' => $item['artist_id'],
+                'slug' => $item['slug'],
+                'title' => $item['title'],
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $chunk));
+
+            $created = Album::query()
+                ->whereIn('slug', array_column($chunk, 'slug'))
+                ->get();
+
+            foreach ($created as $album) {
+                $key = $album->artist_id.'|'.$album->slug;
+
+                if (isset($missing[$key])) {
+                    $albums->put($key, $album);
+                }
+            }
+        }
+    }
+
+    /**
+     * Upload missing artist pictures and album covers concurrently and persist
+     * their paths with batched upserts.
+     *
+     * @param  array<string, array{name: string, dirs: array<int, string>}>  $artistDirs
+     * @param  array<string, array{artist_slug: string, slug: string, title: string, dirs: array<int, string>}>  $albumDirs
+     * @param  Collection<string, Artist>  $artists
+     * @param  Collection<string, Album>  $albums
+     */
+    private function uploadImages(array $artistDirs, array $albumDirs, Collection $artists, Collection $albums, bool $delete): void
+    {
+        $uploads = [];
+        $owners = [];
+
+        foreach ($artistDirs as $slug => $meta) {
+            $artist = $artists->get($slug);
+
+            if ($artist === null || $artist->image_path !== null) {
+                continue;
+            }
+
+            $image = $this->firstPath($meta['dirs'], fn (string $dir): ?string => $this->artistImagePath($dir));
+
+            if ($image === null) {
+                continue;
+            }
+
+            $key = "artists/{$artist->id}/image.jpg";
+            $uploads[$key] = $image;
+            $owners[$key] = ['type' => 'artist', 'model' => $artist, 'source' => $image];
+        }
+
+        foreach ($albumDirs as $meta) {
+            $artist = $artists->get($meta['artist_slug']);
+
+            if ($artist === null) {
+                continue;
+            }
+
+            $album = $albums->get($artist->id.'|'.$meta['slug']);
+
+            if ($album === null || $album->cover_path !== null) {
+                continue;
+            }
+
+            $cover = $this->firstPath($meta['dirs'], fn (string $dir): ?string => $this->albumCoverPath($dir));
+
+            if ($cover === null) {
+                continue;
+            }
+
+            $key = "albums/{$album->id}/cover.jpg";
+            $uploads[$key] = $cover;
+            $owners[$key] = ['type' => 'album', 'model' => $album, 'source' => $cover];
+        }
+
+        if ($uploads === []) {
+            return;
+        }
+
+        $errors = $this->uploader->uploadMany($uploads);
+
+        $now = now();
+        $artistRows = [];
+        $albumRows = [];
+
+        foreach ($owners as $key => $owner) {
+            if (isset($errors[$key])) {
+                continue;
+            }
+
+            $model = $owner['model'];
+
+            if ($owner['type'] === 'artist') {
+                $artistRows[] = [
+                    'id' => $model->id,
+                    'name' => $model->name,
+                    'slug' => $model->slug,
+                    'image_path' => $key,
+                    'created_at' => $model->created_at ?? $now,
+                    'updated_at' => $now,
+                ];
+            } else {
+                $albumRows[] = [
+                    'id' => $model->id,
+                    'artist_id' => $model->artist_id,
+                    'title' => $model->title,
+                    'slug' => $model->slug,
+                    'cover_path' => $key,
+                    'created_at' => $model->created_at ?? $now,
+                    'updated_at' => $now,
+                ];
+            }
+
+            if ($delete) {
+                @unlink($owner['source']);
+            }
+        }
+
+        if ($artistRows !== []) {
+            DB::table('artists')->upsert($artistRows, ['id'], ['image_path', 'updated_at']);
+        }
+
+        if ($albumRows !== []) {
+            DB::table('albums')->upsert($albumRows, ['id'], ['cover_path', 'updated_at']);
+        }
+    }
+
+    /**
+     * @param  array<int, string>  $dirs
+     * @param  callable(string): ?string  $finder
+     */
+    private function firstPath(array $dirs, callable $finder): ?string
+    {
+        foreach ($dirs as $dir) {
+            $path = $finder($dir);
+
+            if ($path !== null) {
+                return $path;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -273,25 +506,6 @@ class CatalogImporter
         return $pending;
     }
 
-    private function uploadArtistImage(Artist $artist, string $artistDir, bool $delete): bool
-    {
-        $image = $this->artistImagePath($artistDir);
-
-        if ($artist->image_path !== null || $image === null) {
-            return false;
-        }
-
-        $key = "artists/{$artist->id}/image.jpg";
-        Storage::disk('b2')->put($key, fopen($image, 'rb'));
-        $artist->update(['image_path' => $key]);
-
-        if ($delete) {
-            @unlink($image);
-        }
-
-        return true;
-    }
-
     /**
      * Find the artist picture: deemix names it after the artist (`Anuel AA.jpg`),
      * but a `folder.jpg` is also accepted as a fallback.
@@ -331,25 +545,6 @@ class CatalogImporter
         }
 
         return $fallback;
-    }
-
-    private function uploadAlbumCover(Album $album, string $albumDir, bool $delete): bool
-    {
-        $cover = $this->albumCoverPath($albumDir);
-
-        if ($album->cover_path !== null || $cover === null) {
-            return false;
-        }
-
-        $key = "albums/{$album->id}/cover.jpg";
-        Storage::disk('b2')->put($key, fopen($cover, 'rb'));
-        $album->update(['cover_path' => $key]);
-
-        if ($delete) {
-            @unlink($cover);
-        }
-
-        return true;
     }
 
     private function albumCoverPath(string $albumDir): ?string

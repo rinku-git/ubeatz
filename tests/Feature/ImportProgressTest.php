@@ -9,6 +9,7 @@ use App\Models\Song;
 use App\Models\User;
 use App\Services\B2Uploader;
 use App\Services\ImportRunner;
+use Closure;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
@@ -174,7 +175,7 @@ class ImportProgressTest extends TestCase
 
     public function test_sync_import_processes_songs_in_batches(): void
     {
-        config(['ubeatz.import.concurrency' => 2]);
+        config(['ubeatz.import.concurrency' => 1]);
 
         $this->putFile('Artist/folder.jpg');
         $this->putFile('Artist/Album/cover.jpg');
@@ -219,9 +220,10 @@ class ImportProgressTest extends TestCase
         {
             /**
              * @param  array<string, string>  $files
+             * @param  (Closure(string, ?\Throwable): void)|null  $onSettled
              * @return array<string, \Throwable>
              */
-            public function uploadMany(array $files): array
+            public function uploadMany(array $files, ?Closure $onSettled = null): array
             {
                 $failed = [];
 
@@ -231,6 +233,8 @@ class ImportProgressTest extends TestCase
                     } else {
                         Storage::disk('b2')->put($key, fopen($path, 'rb'));
                     }
+
+                    $onSettled?->call($this, $key, $failed[$key] ?? null);
                 }
 
                 return $failed;

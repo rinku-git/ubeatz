@@ -6,8 +6,11 @@ use App\Models\Album;
 use App\Models\Artist;
 use App\Models\ImportRun;
 use App\Models\Song;
+use App\Services\B2Uploader;
+use Closure;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Storage;
+use RuntimeException;
 use Tests\TestCase;
 
 class CatalogImportTest extends TestCase
@@ -157,6 +160,50 @@ class CatalogImportTest extends TestCase
         $this->assertSame(0, Artist::query()->count());
         $this->assertSame(0, Album::query()->count());
         $this->assertSame(0, Song::query()->count());
+    }
+
+    public function test_cover_upload_failures_do_not_block_the_import(): void
+    {
+        $this->putFile('Artist/folder.jpg');
+        $this->putFile('Artist/Album/cover.jpg');
+        $this->putFile('Artist/Album/01 - Song.mp3');
+
+        $this->app->instance(B2Uploader::class, new class extends B2Uploader
+        {
+            /**
+             * @param  array<string, string>  $files
+             * @param  (Closure(string, ?\Throwable): void)|null  $onSettled
+             * @return array<string, \Throwable>
+             */
+            public function uploadMany(array $files, ?Closure $onSettled = null): array
+            {
+                $failed = [];
+
+                foreach ($files as $key => $path) {
+                    if (str_starts_with($key, 'albums/')) {
+                        $failed[$key] = new RuntimeException('cover failed');
+                    } else {
+                        Storage::disk('b2')->put($key, fopen($path, 'rb'));
+                    }
+
+                    $onSettled?->call($this, $key, $failed[$key] ?? null);
+                }
+
+                return $failed;
+            }
+        });
+
+        $this->artisan('catalog:import', ['--path' => $this->library, '--sync' => true])
+            ->assertSuccessful();
+
+        $artist = Artist::query()->where('name', 'Artist')->firstOrFail();
+        $album = Album::query()->where('artist_id', $artist->id)->firstOrFail();
+        $song = Song::query()->where('album_id', $album->id)->firstOrFail();
+
+        $this->assertNotNull($artist->image_path);
+        $this->assertNull($album->cover_path);
+        $this->assertNotNull($song->file_path);
+        Storage::disk('b2')->assertExists($song->file_path);
     }
 
     public function test_imports_more_songs_than_one_insert_batch(): void

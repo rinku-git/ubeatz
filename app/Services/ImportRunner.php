@@ -98,14 +98,15 @@ class ImportRunner
     }
 
     /**
-     * Process the pending songs inline: files are uploaded concurrently in
-     * batches and the database is updated with batched queries.
+     * Process the pending songs inline: files are uploaded with a sliding window
+     * of concurrent requests and the database is updated in flush batches.
      *
      * @param  array<int, array{song: Song, mp3: string, lrc: ?string}>  $pending
      */
     public function processSync(ImportRun $run, array $pending, ?Closure $onProgress = null): void
     {
-        $batchSize = max(1, (int) config('ubeatz.import.concurrency', 8));
+        $concurrency = max(1, (int) config('ubeatz.import.concurrency', 8));
+        $batchSize = max(1, $concurrency * 3);
 
         foreach (array_chunk($pending, $batchSize) as $chunk) {
             $this->processSyncChunk($run, $chunk, $onProgress);
@@ -119,12 +120,27 @@ class ImportRunner
     {
         $uploads = [];
         $items = [];
+        $keyOwners = [];
+        $remaining = [];
+        $signaled = [];
+        $progressed = 0;
+
+        $signal = function (int $songId) use (&$signaled, &$progressed, $onProgress): void {
+            if (isset($signaled[$songId])) {
+                return;
+            }
+
+            $signaled[$songId] = true;
+            $progressed++;
+            $onProgress?->call($this, $progressed);
+        };
 
         foreach ($chunk as $item) {
             $song = $item['song'];
 
             if (! is_file($item['mp3'])) {
                 $items[$song->id] = ['song' => $song];
+                $signal($song->id);
 
                 continue;
             }
@@ -133,9 +149,13 @@ class ImportRunner
             $lrcKey = $item['lrc'] !== null && $song->lyrics_path === null ? "songs/{$song->id}.lrc" : null;
 
             $uploads[$mp3Key] = $item['mp3'];
+            $keyOwners[$mp3Key] = $song->id;
+            $remaining[$song->id] = 1;
 
             if ($lrcKey !== null) {
                 $uploads[$lrcKey] = $item['lrc'];
+                $keyOwners[$lrcKey] = $song->id;
+                $remaining[$song->id]++;
             }
 
             $items[$song->id] = [
@@ -148,7 +168,19 @@ class ImportRunner
             ];
         }
 
-        $errors = $this->uploader->uploadMany($uploads);
+        $errors = $this->uploader->uploadMany($uploads, function (string $key) use (&$remaining, $keyOwners, $signal): void {
+            $songId = $keyOwners[$key] ?? null;
+
+            if ($songId === null) {
+                return;
+            }
+
+            $remaining[$songId]--;
+
+            if ($remaining[$songId] <= 0) {
+                $signal($songId);
+            }
+        });
 
         $now = now();
         $rows = [];
@@ -162,7 +194,6 @@ class ImportRunner
             if (! isset($item['mp3_key'])) {
                 $processed++;
                 $withLyrics += $song->lyrics_path !== null ? 1 : 0;
-                $onProgress?->call($this, $processed);
 
                 continue;
             }
@@ -172,7 +203,6 @@ class ImportRunner
 
             if ($failedUpload) {
                 $run->recordFailure($song->id);
-                $onProgress?->call($this, $processed);
 
                 continue;
             }
@@ -210,7 +240,6 @@ class ImportRunner
 
             $processed++;
             $withLyrics += $lyricsPath !== null ? 1 : 0;
-            $onProgress?->call($this, $processed);
         }
 
         if ($rows !== []) {

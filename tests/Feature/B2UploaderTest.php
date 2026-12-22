@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Services\B2Uploader;
 use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
+use Throwable;
 
 class B2UploaderTest extends TestCase
 {
@@ -44,6 +45,25 @@ class B2UploaderTest extends TestCase
         $this->assertArrayNotHasKey('songs/1.mp3', $errors);
         $this->assertArrayHasKey('songs/2.mp3', $errors);
         $this->assertSame('dummy audio', Storage::disk('b2')->get('songs/1.mp3'));
+    }
+
+    public function test_reports_each_settled_file_to_the_callback(): void
+    {
+        $source = $this->directory.'/song.mp3';
+        file_put_contents($source, 'dummy audio');
+
+        $settled = [];
+
+        $errors = app(B2Uploader::class)->uploadMany([
+            'songs/1.mp3' => $source,
+            'songs/2.mp3' => $this->directory.'/missing.mp3',
+        ], function (string $key, ?Throwable $error) use (&$settled): void {
+            $settled[$key] = $error === null;
+        });
+
+        $this->assertArrayNotHasKey('songs/1.mp3', $errors);
+        $this->assertArrayHasKey('songs/2.mp3', $errors);
+        $this->assertSame(['songs/1.mp3' => true, 'songs/2.mp3' => false], $settled);
     }
 
     public function test_uploading_an_empty_batch_does_nothing(): void
