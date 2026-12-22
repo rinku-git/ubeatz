@@ -35,6 +35,21 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Importer upload concurrency
+    |--------------------------------------------------------------------------
+    |
+    | Number of songs whose files are uploaded to B2 in parallel during a sync
+    | import. Higher values speed up the upload at the cost of more bandwidth
+    | and open file handles.
+    |
+    */
+
+    'import' => [
+        'concurrency' => (int) env('IMPORT_CONCURRENCY', 8),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Downloads
     |--------------------------------------------------------------------------
     |

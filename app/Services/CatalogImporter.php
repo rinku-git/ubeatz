@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Album;
 use App\Models\Artist;
 use App\Models\Song;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
@@ -15,16 +16,24 @@ class CatalogImporter
      * and song records, uploads artist pictures and album covers, and returns the
      * songs that still need their audio (and lyrics) uploaded to B2.
      *
+     * Existing records are preloaded once and missing songs are inserted in
+     * batches, so the scan makes a handful of queries regardless of library size.
+     *
      * @return array<int, array{song: Song, mp3: string, lrc: ?string}>
      */
     public function scan(string $root, bool $delete): array
     {
         $root = rtrim($root, '/\\');
 
+        $artists = Artist::query()->get()->keyBy('slug');
+        $albums = Album::query()->get()->keyBy(fn (Album $album): string => $album->artist_id.'|'.$album->slug);
+        $songs = Song::query()->get()->keyBy('source_path');
+
         $pending = [];
+        $newSongs = [];
 
         foreach ($this->childDirectories($root) as $artistDir) {
-            $artist = $this->findOrCreateArtist($artistDir);
+            $artist = $this->resolveArtist($artistDir, $artists);
 
             if ($artist === null) {
                 continue;
@@ -33,7 +42,7 @@ class CatalogImporter
             $this->uploadArtistImage($artist, $artistDir, $delete);
 
             foreach ($this->childDirectories($artistDir) as $albumDir) {
-                $album = $this->findOrCreateAlbum($artist, $albumDir);
+                $album = $this->resolveAlbum($artist, $albumDir, $albums);
 
                 if ($album === null) {
                     continue;
@@ -43,9 +52,22 @@ class CatalogImporter
 
                 foreach ($this->songFiles($albumDir) as $discNumber => $mp3Paths) {
                     foreach ($mp3Paths as $mp3Path) {
-                        $song = $this->findOrCreateSong($artist, $album, $root, $mp3Path, $discNumber);
+                        $sourcePath = $this->relativePath($root, $mp3Path);
+                        $song = $songs->get($sourcePath);
 
                         if ($song === null) {
+                            [$trackNumber, $title] = $this->parseTrackFilename(basename($mp3Path));
+
+                            $newSongs[] = [
+                                'album_id' => $album->id,
+                                'artist_id' => $artist->id,
+                                'title' => $title,
+                                'track_number' => $trackNumber,
+                                'disc_number' => $discNumber,
+                                'source_path' => $sourcePath,
+                                'mp3' => $mp3Path,
+                            ];
+
                             continue;
                         }
 
@@ -63,7 +85,7 @@ class CatalogImporter
             }
         }
 
-        return $pending;
+        return array_merge($pending, $this->insertMissingSongs($newSongs));
     }
 
     /**
@@ -156,7 +178,10 @@ class CatalogImporter
         return $result;
     }
 
-    private function findOrCreateArtist(string $artistDir): ?Artist
+    /**
+     * @param  Collection<int, Artist>  $artists
+     */
+    private function resolveArtist(string $artistDir, Collection &$artists): ?Artist
     {
         $name = basename($artistDir);
         $slug = Str::slug($name);
@@ -165,10 +190,17 @@ class CatalogImporter
             return null;
         }
 
-        return Artist::query()->firstOrCreate(['slug' => $slug], ['name' => $name]);
+        if (! $artists->has($slug)) {
+            $artists->put($slug, Artist::query()->create(['slug' => $slug, 'name' => $name]));
+        }
+
+        return $artists->get($slug);
     }
 
-    private function findOrCreateAlbum(Artist $artist, string $albumDir): ?Album
+    /**
+     * @param  Collection<int, Album>  $albums
+     */
+    private function resolveAlbum(Artist $artist, string $albumDir, Collection &$albums): ?Album
     {
         $title = basename($albumDir);
         $slug = Str::slug($title);
@@ -177,27 +209,68 @@ class CatalogImporter
             return null;
         }
 
-        return Album::query()->firstOrCreate(
-            ['artist_id' => $artist->id, 'slug' => $slug],
-            ['title' => $title],
-        );
+        $key = $artist->id.'|'.$slug;
+
+        if (! $albums->has($key)) {
+            $albums->put($key, Album::query()->create([
+                'artist_id' => $artist->id,
+                'slug' => $slug,
+                'title' => $title,
+            ]));
+        }
+
+        return $albums->get($key);
     }
 
-    private function findOrCreateSong(Artist $artist, Album $album, string $root, string $mp3Path, int $discNumber): ?Song
+    /**
+     * Insert newly discovered songs in chunks and return them as pending work.
+     *
+     * @param  array<int, array{album_id: int, artist_id: int, title: string, track_number: ?int, disc_number: int, source_path: string, mp3: string}>  $newSongs
+     * @return array<int, array{song: Song, mp3: string, lrc: ?string}>
+     */
+    private function insertMissingSongs(array $newSongs): array
     {
-        [$trackNumber, $title] = $this->parseTrackFilename(basename($mp3Path));
-        $sourcePath = $this->relativePath($root, $mp3Path);
+        if ($newSongs === []) {
+            return [];
+        }
 
-        return Song::query()->firstOrCreate(
-            ['source_path' => $sourcePath],
-            [
-                'album_id' => $album->id,
-                'artist_id' => $artist->id,
-                'title' => $title,
-                'track_number' => $trackNumber,
-                'disc_number' => $discNumber,
-            ],
-        );
+        $pending = [];
+
+        foreach (array_chunk($newSongs, 200) as $chunk) {
+            $now = now();
+
+            Song::query()->insert(array_map(fn (array $item): array => [
+                'album_id' => $item['album_id'],
+                'artist_id' => $item['artist_id'],
+                'title' => $item['title'],
+                'track_number' => $item['track_number'],
+                'disc_number' => $item['disc_number'],
+                'source_path' => $item['source_path'],
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $chunk));
+
+            $inserted = Song::query()
+                ->whereIn('source_path', array_column($chunk, 'source_path'))
+                ->get()
+                ->keyBy('source_path');
+
+            foreach ($chunk as $item) {
+                $song = $inserted->get($item['source_path']);
+
+                if ($song === null) {
+                    continue;
+                }
+
+                $pending[] = [
+                    'song' => $song,
+                    'mp3' => $item['mp3'],
+                    'lrc' => $this->lyricsPathFor($item['mp3']),
+                ];
+            }
+        }
+
+        return $pending;
     }
 
     private function uploadArtistImage(Artist $artist, string $artistDir, bool $delete): bool

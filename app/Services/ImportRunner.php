@@ -8,7 +8,9 @@ use App\Jobs\ProcessSongJob;
 use App\Models\ImportRun;
 use App\Models\Song;
 use App\Models\User;
+use Carbon\CarbonInterface;
 use Closure;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Throwable;
 
@@ -17,6 +19,7 @@ class ImportRunner
     public function __construct(
         private CatalogImporter $importer,
         private MetadataReader $reader,
+        private B2Uploader $uploader,
     ) {}
 
     /**
@@ -95,22 +98,154 @@ class ImportRunner
     }
 
     /**
-     * Process the pending songs inline, updating the run's progress counters.
+     * Process the pending songs inline: files are uploaded concurrently in
+     * batches and the database is updated with batched queries.
      *
      * @param  array<int, array{song: Song, mp3: string, lrc: ?string}>  $pending
      */
     public function processSync(ImportRun $run, array $pending, ?Closure $onProgress = null): void
     {
-        foreach ($pending as $index => $item) {
-            $job = new ProcessSongJob($item['song'], $item['mp3'], $item['lrc'], $run->delete_source, $run->id);
+        $batchSize = max(1, (int) config('ubeatz.import.concurrency', 8));
 
-            try {
-                $job->handle($this->reader);
-            } catch (Throwable) {
-                $run->recordFailure($item['song']->id);
+        foreach (array_chunk($pending, $batchSize) as $chunk) {
+            $this->processSyncChunk($run, $chunk, $onProgress);
+        }
+    }
+
+    /**
+     * @param  array<int, array{song: Song, mp3: string, lrc: ?string}>  $chunk
+     */
+    private function processSyncChunk(ImportRun $run, array $chunk, ?Closure $onProgress): void
+    {
+        $uploads = [];
+        $items = [];
+
+        foreach ($chunk as $item) {
+            $song = $item['song'];
+
+            if (! is_file($item['mp3'])) {
+                $items[$song->id] = ['song' => $song];
+
+                continue;
             }
 
-            $onProgress?->call($this, $index + 1);
+            $mp3Key = "songs/{$song->id}.mp3";
+            $lrcKey = $item['lrc'] !== null && $song->lyrics_path === null ? "songs/{$song->id}.lrc" : null;
+
+            $uploads[$mp3Key] = $item['mp3'];
+
+            if ($lrcKey !== null) {
+                $uploads[$lrcKey] = $item['lrc'];
+            }
+
+            $items[$song->id] = [
+                'song' => $song,
+                'mp3' => $item['mp3'],
+                'lrc' => $item['lrc'],
+                'mp3_key' => $mp3Key,
+                'lrc_key' => $lrcKey,
+                'metadata' => $this->reader->read($item['mp3']),
+            ];
+        }
+
+        $errors = $this->uploader->uploadMany($uploads);
+
+        $now = now();
+        $rows = [];
+        $albumYears = [];
+        $processed = 0;
+        $withLyrics = 0;
+
+        foreach ($items as $item) {
+            $song = $item['song'];
+
+            if (! isset($item['mp3_key'])) {
+                $processed++;
+                $withLyrics += $song->lyrics_path !== null ? 1 : 0;
+                $onProgress?->call($this, $processed);
+
+                continue;
+            }
+
+            $failedUpload = isset($errors[$item['mp3_key']])
+                || ($item['lrc_key'] !== null && isset($errors[$item['lrc_key']]));
+
+            if ($failedUpload) {
+                $run->recordFailure($song->id);
+                $onProgress?->call($this, $processed);
+
+                continue;
+            }
+
+            $metadata = $item['metadata'];
+            $lyricsPath = $song->lyrics_path ?? $item['lrc_key'];
+
+            $rows[] = [
+                'id' => $song->id,
+                'album_id' => $song->album_id,
+                'artist_id' => $song->artist_id,
+                'source_path' => $song->source_path,
+                'title' => $metadata['title'] ?? $song->title,
+                'track_number' => $metadata['track_number'] ?? $song->track_number,
+                'disc_number' => $metadata['disc_number'] ?? $song->disc_number,
+                'duration' => $metadata['duration'] ?? $song->duration,
+                'genre' => $metadata['genre'] ?? $song->genre,
+                'file_path' => $item['mp3_key'],
+                'lyrics_path' => $lyricsPath,
+                'created_at' => $song->created_at ?? $now,
+                'updated_at' => $now,
+            ];
+
+            if ($metadata['year'] !== null) {
+                $albumYears[$song->album_id] = $metadata['year'];
+            }
+
+            if ($run->delete_source) {
+                @unlink($item['mp3']);
+
+                if ($item['lrc'] !== null) {
+                    @unlink($item['lrc']);
+                }
+            }
+
+            $processed++;
+            $withLyrics += $lyricsPath !== null ? 1 : 0;
+            $onProgress?->call($this, $processed);
+        }
+
+        if ($rows !== []) {
+            DB::table('songs')->upsert($rows, ['id'], [
+                'title', 'track_number', 'disc_number', 'duration', 'genre', 'file_path', 'lyrics_path', 'updated_at',
+            ]);
+        }
+
+        $this->updateAlbumYears($albumYears, $now);
+
+        if ($processed > 0) {
+            $run->recordSuccesses($processed, $withLyrics);
+        }
+    }
+
+    /**
+     * @param  array<int, int>  $albumYears  album id => year
+     */
+    private function updateAlbumYears(array $albumYears, CarbonInterface $now): void
+    {
+        if ($albumYears === []) {
+            return;
+        }
+
+        $byYear = [];
+
+        foreach ($albumYears as $albumId => $year) {
+            $byYear[$year][] = $albumId;
+        }
+
+        foreach ($byYear as $year => $albumIds) {
+            DB::table('albums')->whereIn('id', $albumIds)->whereNull('year')->update([
+                'year' => $year,
+                'updated_at' => $now,
+            ]);
         }
     }
 

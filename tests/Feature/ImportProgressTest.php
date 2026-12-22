@@ -7,10 +7,12 @@ use App\Jobs\ProcessSongJob;
 use App\Models\ImportRun;
 use App\Models\Song;
 use App\Models\User;
+use App\Services\B2Uploader;
 use App\Services\ImportRunner;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use RuntimeException;
 use Tests\TestCase;
 
 class ImportProgressTest extends TestCase
@@ -141,6 +143,115 @@ class ImportProgressTest extends TestCase
             ->assertOk()
             ->assertSee('Importación en curso')
             ->assertSee('Últimas importaciones');
+    }
+
+    public function test_record_successes_updates_counters_and_completes_only_at_the_end(): void
+    {
+        $run = ImportRun::factory()->create([
+            'status' => ImportRunStatus::Running,
+            'total_songs' => 3,
+            'processed_songs' => 0,
+            'lyrics_songs' => 0,
+            'finished_at' => null,
+        ]);
+
+        $run->recordSuccesses(2, 1);
+        $run->refresh();
+
+        $this->assertSame(ImportRunStatus::Running, $run->status);
+        $this->assertSame(2, $run->processed_songs);
+        $this->assertSame(1, $run->lyrics_songs);
+        $this->assertNull($run->finished_at);
+
+        $run->recordSuccesses(1, 1);
+        $run->refresh();
+
+        $this->assertSame(ImportRunStatus::Completed, $run->status);
+        $this->assertSame(3, $run->processed_songs);
+        $this->assertSame(2, $run->lyrics_songs);
+        $this->assertNotNull($run->finished_at);
+    }
+
+    public function test_sync_import_processes_songs_in_batches(): void
+    {
+        config(['ubeatz.import.concurrency' => 2]);
+
+        $this->putFile('Artist/folder.jpg');
+        $this->putFile('Artist/Album/cover.jpg');
+
+        for ($i = 1; $i <= 5; $i++) {
+            $name = sprintf('%02d - Song %d', $i, $i);
+            $this->putFile("Artist/Album/{$name}.mp3");
+
+            if ($i % 2 === 0) {
+                $this->putFile("Artist/Album/{$name}.lrc");
+            }
+        }
+
+        $this->artisan('catalog:import', ['--path' => $this->library, '--sync' => true])
+            ->assertSuccessful();
+
+        $run = ImportRun::query()->first();
+
+        $this->assertNotNull($run);
+        $this->assertSame(ImportRunStatus::Completed, $run->status);
+        $this->assertSame(5, $run->total_songs);
+        $this->assertSame(5, $run->processed_songs);
+        $this->assertSame(0, $run->failed_songs);
+        $this->assertSame(2, $run->lyrics_songs);
+
+        $songs = Song::query()->orderBy('id')->get();
+        $this->assertCount(5, $songs);
+        $this->assertSame(2, $songs->whereNotNull('lyrics_path')->count());
+
+        foreach ($songs as $song) {
+            $this->assertNotNull($song->file_path);
+            Storage::disk('b2')->assertExists($song->file_path);
+        }
+    }
+
+    public function test_sync_import_records_failed_uploads_without_blocking_the_batch(): void
+    {
+        $this->putFile('Artist/Album/01 - Song One.mp3');
+        $this->putFile('Artist/Album/02 - Song Two.mp3');
+
+        $this->app->instance(B2Uploader::class, new class extends B2Uploader
+        {
+            /**
+             * @param  array<string, string>  $files
+             * @return array<string, \Throwable>
+             */
+            public function uploadMany(array $files): array
+            {
+                $failed = [];
+
+                foreach ($files as $key => $path) {
+                    if (str_contains($path, 'Song One')) {
+                        $failed[$key] = new RuntimeException('upload failed');
+                    } else {
+                        Storage::disk('b2')->put($key, fopen($path, 'rb'));
+                    }
+                }
+
+                return $failed;
+            }
+        });
+
+        $this->artisan('catalog:import', ['--path' => $this->library, '--sync' => true])
+            ->assertSuccessful();
+
+        $run = ImportRun::query()->first();
+        $failedSong = Song::query()->where('title', 'Song One')->firstOrFail();
+        $uploadedSong = Song::query()->where('title', 'Song Two')->firstOrFail();
+
+        $this->assertNotNull($run);
+        $this->assertSame(ImportRunStatus::Completed, $run->status);
+        $this->assertSame(1, $run->processed_songs);
+        $this->assertSame(1, $run->failed_songs);
+        $this->assertSame([$failedSong->id], $run->failed_song_ids);
+        $this->assertNull($failedSong->file_path);
+        $this->assertNotNull($uploadedSong->file_path);
+        Storage::disk('b2')->assertExists($uploadedSong->file_path);
     }
 
     private function putFile(string $relative, string $contents = 'dummy file contents'): void

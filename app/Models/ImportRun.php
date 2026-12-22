@@ -57,18 +57,37 @@ class ImportRun extends Model
 
     public function recordSuccess(bool $withLyrics): void
     {
-        DB::transaction(function () use ($withLyrics): void {
-            $run = static::query()->whereKey($this->getKey())->lockForUpdate()->first();
+        $this->recordSuccesses(1, $withLyrics ? 1 : 0);
+    }
 
-            if ($run === null) {
-                return;
-            }
+    public function recordSuccesses(int $processed, int $withLyrics = 0): void
+    {
+        static::incrementProgress($this->getKey(), $processed, $withLyrics);
+    }
 
-            $run->processed_songs++;
-            $run->lyrics_songs += $withLyrics ? 1 : 0;
-            $run->touchCompletion();
-            $run->save();
-        });
+    /**
+     * Atomically bump a run's counters in a single query and complete it once every
+     * song has been processed or failed.
+     */
+    public static function incrementProgress(int $runId, int $processed = 1, int $lyrics = 0): void
+    {
+        $processed = max(0, $processed);
+        $lyrics = max(0, $lyrics);
+
+        if ($processed === 0 && $lyrics === 0) {
+            return;
+        }
+
+        $completed = ImportRunStatus::Completed->value;
+        $reachedCompletion = "total_songs > 0 AND processed_songs + failed_songs + {$processed} >= total_songs";
+
+        DB::table('import_runs')->where('id', $runId)->update([
+            'processed_songs' => DB::raw("processed_songs + {$processed}"),
+            'lyrics_songs' => DB::raw("lyrics_songs + {$lyrics}"),
+            'status' => DB::raw("CASE WHEN {$reachedCompletion} THEN '{$completed}' ELSE status END"),
+            'finished_at' => DB::raw("CASE WHEN {$reachedCompletion} THEN CURRENT_TIMESTAMP ELSE finished_at END"),
+            'updated_at' => now(),
+        ]);
     }
 
     public function recordFailure(int $songId): void

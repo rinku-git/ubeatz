@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Album;
 use App\Models\Artist;
+use App\Models\ImportRun;
 use App\Models\Song;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Storage;
@@ -156,6 +157,23 @@ class CatalogImportTest extends TestCase
         $this->assertSame(0, Artist::query()->count());
         $this->assertSame(0, Album::query()->count());
         $this->assertSame(0, Song::query()->count());
+    }
+
+    public function test_imports_more_songs_than_one_insert_batch(): void
+    {
+        $this->putFile('Artist/Album/cover.jpg');
+
+        for ($i = 1; $i <= 205; $i++) {
+            $this->putFile(sprintf('Artist/Album/%03d - Song %d.mp3', $i, $i));
+        }
+
+        $this->artisan('catalog:import', ['--path' => $this->library, '--sync' => true])
+            ->assertSuccessful();
+
+        $this->assertSame(1, Album::query()->count());
+        $this->assertSame(205, Song::query()->count());
+        $this->assertSame(205, Song::query()->whereNotNull('file_path')->count());
+        $this->assertSame(205, ImportRun::query()->first()->processed_songs);
     }
 
     private function putFile(string $relative, string $contents = 'dummy file contents'): void

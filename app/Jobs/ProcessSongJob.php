@@ -43,28 +43,32 @@ class ProcessSongJob implements ShouldQueue
 
         $metadata = $reader->read($this->mp3Path);
 
+        $filePath = $this->song->file_path;
+
+        if ($filePath === null) {
+            $filePath = "songs/{$this->song->id}.mp3";
+            Storage::disk('b2')->put($filePath, fopen($this->mp3Path, 'rb'));
+        }
+
+        $lyricsPath = $this->song->lyrics_path;
+
+        if ($this->lrcPath !== null && $lyricsPath === null) {
+            $lyricsPath = "songs/{$this->song->id}.lrc";
+            Storage::disk('b2')->put($lyricsPath, fopen($this->lrcPath, 'rb'));
+        }
+
         $this->song->forceFill([
             'title' => $metadata['title'] ?? $this->song->title,
             'track_number' => $metadata['track_number'] ?? $this->song->track_number,
             'disc_number' => $metadata['disc_number'] ?? $this->song->disc_number,
             'duration' => $metadata['duration'] ?? $this->song->duration,
             'genre' => $metadata['genre'] ?? $this->song->genre,
+            'file_path' => $filePath,
+            'lyrics_path' => $lyricsPath,
         ])->save();
 
         if ($metadata['year'] !== null) {
             $this->song->album()->whereNull('year')->update(['year' => $metadata['year']]);
-        }
-
-        if ($this->song->file_path === null) {
-            $key = "songs/{$this->song->id}.mp3";
-            Storage::disk('b2')->put($key, fopen($this->mp3Path, 'rb'));
-            $this->song->update(['file_path' => $key]);
-        }
-
-        if ($this->lrcPath !== null && $this->song->lyrics_path === null) {
-            $key = "songs/{$this->song->id}.lrc";
-            Storage::disk('b2')->put($key, fopen($this->lrcPath, 'rb'));
-            $this->song->update(['lyrics_path' => $key]);
         }
 
         if ($this->deleteSource) {
@@ -88,7 +92,9 @@ class ProcessSongJob implements ShouldQueue
 
     private function recordSuccess(): void
     {
-        $this->importRun()?->recordSuccess($this->song->lyrics_path !== null);
+        if ($this->importRunId !== null) {
+            ImportRun::incrementProgress($this->importRunId, 1, $this->song->lyrics_path !== null ? 1 : 0);
+        }
     }
 
     private function importRun(): ?ImportRun
